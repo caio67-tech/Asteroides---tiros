@@ -1,0 +1,688 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Asteroides &amp; Tiros</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#05060f}
+canvas{display:block;width:100%;height:100%;touch-action:none;user-select:none}
+</style>
+<link rel="manifest" href="./manifest.webmanifest">
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+const cv = document.getElementById('c'), g = cv.getContext('2d');
+let W, H, F;
+function resize(){
+  const d = Math.min(devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  cv.width = W*d; cv.height = H*d; g.setTransform(d,0,0,d,0,0);
+  F = Math.min(W,H)*0.9;
+}
+addEventListener('resize', resize); resize();
+
+const LX = 5, LY = 3.6;          // limites de voo
+const ZN = 6, ZF = 115;           // plano da nave e horizonte
+const VEL = 48;                  // velocidade das ondas (fixa, para cair na batida)
+// três fases, cada uma com andamento, cores e rochas próprias
+const ALVOS = 3;                 // fase 2: mísseis a despistar
+const META = 68, ATRASO = 0.4;   // fase 3: distância da corrida; atraso com que o míssil segue a nave
+const OBJETIVOS = ['Fuja da frota até o fim do cinturão', 'Jogue ' + ALVOS + ' mísseis contra os destroços', 'Chegue ao salto antes do rival'];
+const FASES = [
+  {nome:'Cinturão de Asteroides', bpm:104, dur:45, qtd:11, tiro:8, frota:[1.06,1.18], tom:0,  fundo:'#05060f', corpo:'#7a6a5c', borda:'#ffb45c', forma:'rocha'},
+  {nome:'Cemitério de Naves',     bpm:112, dur:50, qtd:10, tiro:6, frota:[1.1,1.23],  tom:-2, fundo:'#031210', corpo:'#4d6470', borda:'#5ff0c8', forma:'placa'},
+  {nome:'Nebulosa de Cristal',    bpm:120, dur:55, qtd:13, tiro:4, frota:[1.13,1.28], tom:3,  fundo:'#14071c', corpo:'#6b5a8c', borda:'#ff7ad9', forma:'cristal'}
+];
+const rnd = (a,b) => a + Math.random()*(b-a);
+const clamp = (v,a,b) => Math.max(a, Math.min(b, v));
+
+let estado = 'inicio', s;
+const stars = Array.from({length:140}, () => ({x:rnd(-30,30), y:rnd(-22,22), z:rnd(1,ZF)}));
+
+// a passagem anda ao acaso, um passo curto por batida, sem desenhar curva nem anel
+function passagem(){
+  const a = s.rota, eixo = (v, d, acel, max, lim) => {
+    d = clamp(d + rnd(-acel, acel), -max, max);
+    if (Math.abs(v+d) > lim) d = -d;
+    return [v+d, d];
+  };
+  const [x,dx] = eixo(a.x, a.dx, 0.75, 1.5, 3.8), [y,dy] = eixo(a.y, a.dy, 0.5, 1.0, 2.6);
+  return s.rota = {x, y, dx, dy};
+}
+function novaRocha(x, y, r){
+  const tipo = FASES[s.fase].forma;
+  const forma = tipo === 'placa' ? [1.15, 0.7, 1.1, 0.65].map(f => f*rnd(0.9,1.05))
+    : tipo === 'cristal' ? Array.from({length:8}, (_,i) => (i%2 ? 0.7 : 1.15)*rnd(0.92,1.05))
+    : Array.from({length:9}, () => rnd(0.82,1.15));
+  return {x, y, r, z: ZF, rot: rnd(0,7), giro: rnd(-2,2), forma, corpo: FASES[s.fase].corpo, borda: FASES[s.fase].borda};
+}
+function iniciaFase(n){
+  const f = FASES[n];
+  s.fase = n; s.pontos0 = s.pontos; s.t0 = s.t; s.onda_n = 0; BPM = f.bpm; TEMPO = 60/BPM; tom = f.tom;
+  s.proxT = s.t + 6*TEMPO; s.tiroEm = s.t + 14*TEMPO; s.ladoEm = s.t + 10*TEMPO;
+  s.titulo = 3.5;
+  s.fimFase = n === 0 ? s.t + f.dur : Infinity;
+  s.missil = null; s.caminho = []; s.abatidos = 0; s.mislEm = s.t + 10*TEMPO; s.meu = 0; s.dele = 3;
+  s.shots = []; s.boom = null;
+  if (ac){ passoMus = 0; horaMus = ac.currentTime + 0.05; s.audio0 = horaMus - s.t; }   // música e ondas partem juntas
+}
+let recorde = 0;
+try { recorde = Number(localStorage.getItem('asteroides-recorde')) || 0; } catch (e) {}
+function fecha(como){
+  estado = como; s.fim = performance.now(); drag = null;
+  s.novoRecorde = s.pontos > recorde;
+  if (s.novoRecorde){ recorde = s.pontos; try { localStorage.setItem('asteroides-recorde', recorde); } catch (e) {} }
+}
+function pausa(){
+  if (estado === 'jogo'){ estado = 'pausa'; drag = null; alvo = null; if (ac) ac.suspend(); }
+  else if (estado === 'pausa'){ estado = 'jogo'; if (ac && !mudo) ac.resume(); }
+}
+function novo(fase, pontos){
+  s = {pontos: pontos || 0, lado:0, t:0, x:0, y:0, vx:0, vy:0, v:1, gap:65, rocks:[], shots:[], sparks:[], ondas:[], rota:{x:0,y:0,dx:0,dy:0},
+       inv:0, flash:0, shake:0, onda:0, zoom:1, rastro:[], combo:0, comboT:0, msg:'', msgT:0, rasantes:0, batidas:0, fim:0};
+  iniciaFase(fase || 0);
+  
+  estado = 'jogo';
+}
+
+// ---------- música lounge original e efeitos ----------
+let ac = null, saida, musica, eco, ruido, mudo = false, passoMus = 0, horaMus = 0;
+let BPM = 104, TEMPO = 60/BPM, tom = 0;
+const hz = m => 440*Math.pow(2,(m-69)/12);
+const nota = m => m + tom;      // cada fase toca em um tom
+// cada compasso: [baixo, acorde]
+const HARM = [
+  [38,[53,57,60,64]], [43,[53,57,59,64]], [36,[52,55,59,62]], [45,[55,58,61,65]],
+  [38,[53,57,60,64]], [37,[53,56,59,63]], [36,[52,55,59,62]], [36,[52,57,62,64]],
+  [41,[57,60,64,67]], [41,[56,60,62,67]], [40,[55,59,62,66]], [45,[55,61,64,66]],
+  [38,[53,57,60,64]], [43,[53,57,59,64]], [36,[52,55,59,62]], [45,[55,58,61,65]] ];
+// melodia: [colcheia, nota, duração em colcheias]
+const MEL = [
+  [[0,76,3],[3,77,1],[4,81,3]], [[1,79,2],[4,76,4]], [[0,74,2],[2,76,2],[5,71,3]], [[2,73,2],[4,77,2],[6,76,2]],
+  [[0,81,4],[5,77,1],[6,76,2]], [[1,75,2],[4,80,4]], [[0,79,6]], [],
+  [[0,84,2],[3,81,3],[6,79,2]], [[0,80,4],[5,79,3]], [[1,78,2],[3,74,1],[4,71,4]], [[2,73,2],[4,76,2],[6,78,2]],
+  [[0,77,3],[3,76,1],[4,74,4]], [[2,71,2],[4,76,4]], [[0,74,6]], [] ];
+function montaSom(ctx){
+  ac = ctx;
+  saida = ac.createDynamicsCompressor(); saida.threshold.value = -12; saida.ratio.value = 4;
+  saida.connect(ac.destination);
+  musica = ac.createGain(); musica.gain.value = 0.75; musica.connect(saida);
+  const rv = ac.createConvolver(), n = Math.floor(ac.sampleRate*2.2), ir = ac.createBuffer(2,n,ac.sampleRate);
+  for (let c=0;c<2;c++){ const d = ir.getChannelData(c); for (let i=0;i<n;i++) d[i] = (Math.random()*2-1)*Math.pow(1-i/n,3); }
+  rv.buffer = ir; eco = ac.createGain(); eco.gain.value = 0.22; eco.connect(rv); rv.connect(musica);
+  ruido = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
+  const d = ruido.getChannelData(0); for (let i=0;i<d.length;i++) d[i] = Math.random()*2-1;
+}
+function env(t, pico, ataque, dur, destino, molhado){
+  const v = ac.createGain();
+  v.gain.setValueAtTime(0.0001,t); v.gain.linearRampToValueAtTime(pico,t+ataque);
+  v.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+  v.connect(destino || musica); if (molhado) v.connect(eco);
+  return v;
+}
+function osc(tipo, f, t, dur, destino, desafina){
+  const o = ac.createOscillator(); o.type = tipo; o.frequency.value = f; o.detune.value = desafina || 0;
+  o.connect(destino); o.start(t); o.stop(t+dur+0.05); return o;
+}
+function piano(m, t, dur, vol){          // piano elétrico (FM)
+  const f = hz(m), v = env(t, vol, 0.012, dur, null, true);
+  const p = osc('sine', f, t, dur, v, -4);
+  osc('sine', f, t, dur, v, 5);
+  const mod = ac.createGain(); mod.gain.setValueAtTime(f*1.3,t); mod.gain.exponentialRampToValueAtTime(f*0.08,t+0.7);
+  mod.connect(p.frequency); osc('sine', f, t, dur, mod);
+}
+let onda_sax = null, ultimaNota = null;
+function sax(m, t, dur, vol){
+  const f = hz(m), fim = t + dur;
+  if (!onda_sax || onda_sax.ctx !== ac){          // harmônicos de um sax tenor, do 1º ao 14º
+    const amp = [0,1,0.72,0.85,0.5,0.42,0.3,0.26,0.17,0.13,0.1,0.07,0.05,0.035,0.025];
+    onda_sax = {ctx: ac, w: ac.createPeriodicWave(new Float32Array(amp.length), new Float32Array(amp))};
+  }
+  const v = ac.createGain(); v.connect(musica); v.connect(eco);
+  v.gain.setValueAtTime(0.0001,t); v.gain.linearRampToValueAtTime(vol*0.8,t+0.035);
+  v.gain.linearRampToValueAtTime(vol,t+Math.min(0.2,dur*0.5));
+  v.gain.setValueAtTime(vol*0.85,fim-0.09); v.gain.exponentialRampToValueAtTime(0.0001,fim+0.07);
+  const lp = ac.createBiquadFilter(); lp.type = 'lowpass'; lp.Q.value = 0.7;
+  lp.frequency.setValueAtTime(900,t); lp.frequency.linearRampToValueAtTime(3400,t+0.1); lp.frequency.linearRampToValueAtTime(2200,fim);
+  let fim_cadeia = lp;
+  for (const [freq, q, ganho] of [[620,2.5,6],[1500,3,5]]){       // as duas ressonâncias do tubo
+    const p = ac.createBiquadFilter(); p.type = 'peaking'; p.frequency.value = freq; p.Q.value = q; p.gain.value = ganho;
+    fim_cadeia.connect(p); fim_cadeia = p;
+  }
+  fim_cadeia.connect(v);
+  const vib = ac.createGain(); vib.gain.setValueAtTime(0,t); vib.gain.setValueAtTime(0,t+0.2);
+  vib.gain.linearRampToValueAtTime(28,t+0.6); osc('sine', 4.8, t, dur, vib);
+  const de = ultimaNota && Math.abs(ultimaNota - m) < 6 ? hz(ultimaNota) : f*0.95;   // liga uma nota na outra
+  ultimaNota = m;
+  for (const [des, nivel] of [[0,0.75],[7,0.22]]){
+    const o = ac.createOscillator(), n = ac.createGain(); n.gain.value = nivel;
+    o.setPeriodicWave(onda_sax.w); o.detune.value = des;
+    o.frequency.setValueAtTime(de,t); o.frequency.exponentialRampToValueAtTime(f,t+0.07);
+    vib.connect(o.detune); o.connect(n); n.connect(lp); o.start(t); o.stop(fim+0.1);
+  }
+  chiado(t, 0.09, vol*0.9, 'bandpass', 1800, v);                  // ataque do sopro
+  chiado(t, dur, vol*0.12, 'bandpass', 3200, v);                  // ar durante a nota
+}
+function baixo(m, t, dur){
+  const v = env(t, 0.22, 0.02, dur), lp = ac.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 520; lp.connect(v);
+  osc('triangle', hz(m), t, dur, lp); osc('sine', hz(m), t, dur, v);
+}
+function chiado(t, dur, vol, tipo, f, destino, ate){
+  const s0 = ac.createBufferSource(); s0.buffer = ruido; s0.loop = true;
+  const fl = ac.createBiquadFilter(); fl.type = tipo; fl.frequency.setValueAtTime(f,t);
+  if (ate) fl.frequency.exponentialRampToValueAtTime(ate,t+dur);
+  s0.connect(fl); fl.connect(env(t, vol, ate ? dur*0.4 : 0.004, dur, destino)); s0.start(t); s0.stop(t+dur+0.05);
+}
+function bumbo(t){
+  const v = env(t, 0.3, 0.004, 0.28), o = osc('sine', 110, t, 0.28, v);
+  o.frequency.exponentialRampToValueAtTime(45, t+0.2);
+}
+function tocaColcheia(i, t){
+  const c = Math.floor(i/8) % HARM.length, n = i % 8;
+  const [bx, ac4] = HARM[c], e = TEMPO/2;
+  if (n === 0) ac4.forEach((m,k) => piano(nota(m), t + k*0.018, e*6, 0.055));
+  if (n === 3) ac4.forEach((m,k) => piano(nota(m), t + k*0.008, e*3, 0.038));
+  if (n === 0) baixo(nota(bx), t, e*2.8);
+  if (n === 3) baixo(nota(bx+7), t, e*1.2);
+  if (n === 4) baixo(nota(bx+12), t, e*1.8);
+  if (n === 7) baixo(nota(HARM[(c+1)%HARM.length][0]+1), t, e);
+  if (n === 0 || n === 5) bumbo(t);
+  if (n === 2 || n === 6) { chiado(t, 0.16, 0.09, 'bandpass', 1900); chiado(t, 0.05, 0.08, 'bandpass', 800); }
+  chiado(t, n%2 ? 0.09 : 0.05, n%2 ? 0.045 : 0.025, 'highpass', 7500);
+  for (const [q,m,d] of MEL[c]) if (q === n) sax(nota(m-12), t, e*d*0.96, 0.075);
+}
+function agenda(ate){
+  while (horaMus < ate){
+    tocaColcheia(passoMus, horaMus);
+    horaMus += TEMPO * (passoMus % 2 ? 0.42 : 0.58);   // balanço
+    passoMus++;
+  }
+}
+function ligaSom(){
+  if (!ac){
+    const C = window.AudioContext || window.webkitAudioContext; if (!C) return;
+    montaSom(new C()); horaMus = ac.currentTime + 0.1;
+    setInterval(() => {
+      if (ac.state !== 'running') return;
+      if (horaMus < ac.currentTime) horaMus = ac.currentTime + 0.05;
+      agenda(ac.currentTime + 0.3);
+    }, 60);
+  }
+  if (ac.state !== 'running' && !mudo && estado !== 'pausa') ac.resume();
+}
+function alternaSom(){
+  mudo = !mudo;
+  if (ac) mudo || estado === 'pausa' ? ac.suspend() : ac.resume(); else if (!mudo) ligaSom();
+}
+function som(tipo, n){
+  if (!ac || mudo) return;
+  const t = ac.currentTime;
+  if (tipo === 'rasante'){
+    chiado(t, 0.25, 0.15, 'bandpass', 500, saida, 4200);
+    piano([86,88,91,93,96][(n||1)%5], t, 0.3, 0.035);
+  } else if (tipo === 'batida'){
+    chiado(t, 0.5, 0.5, 'lowpass', 900, saida);
+    const o = osc('sine', 130, t, 0.45, env(t, 0.5, 0.004, 0.45, saida));
+    o.frequency.exponentialRampToValueAtTime(35, t+0.4);
+  } else {
+    osc('square', 880, t, 0.07, env(t, 0.05, 0.005, 0.07, saida));
+    osc('square', 880, t+0.11, 0.07, env(t+0.11, 0.05, 0.005, 0.07, saida));
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden){ if (estado === 'jogo') pausa(); else if (ac) ac.suspend(); }
+  else if (ac && !mudo && estado !== 'pausa') ac.resume();
+});
+
+// ---------- controles ----------
+const keys = {};
+let drag = null, alvo = null;
+addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if (k.startsWith('arrow') || k === ' ') e.preventDefault();
+  if (k === 'm'){ if (!e.repeat) alternaSom(); return; }
+  if (k === 'p' || k === 'escape' || (estado === 'pausa' && (k === 'enter' || k === ' '))){ if (!e.repeat) pausa(); return; }
+  ligaSom();
+  keys[k] = true; alvo = null;
+  if ((k === 'enter' || k === ' ') && !e.repeat) comecar();
+});
+addEventListener('keyup', e => keys[e.key.toLowerCase()] = false);
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; drag = null; });
+cv.addEventListener('pointerdown', e => {
+  if (e.clientX > W-64 && e.clientY > H-64){ alternaSom(); return; }
+  if (estado === 'pausa'){ pausa(); return; }
+  if (estado === 'jogo' && e.clientX < 64 && e.clientY > H-64){ pausa(); return; }
+  ligaSom();
+  if (estado !== 'jogo') { comecar(); return; }
+  drag = {id:e.pointerId, x:e.clientX, y:e.clientY};
+  alvo = {x:s.x, y:s.y};
+});
+cv.addEventListener('pointermove', e => {
+  if (!drag || e.pointerId !== drag.id || estado !== 'jogo') return;
+  const k = 19/Math.min(W,H);
+  alvo.x = clamp(alvo.x + (e.clientX-drag.x)*k, -LX, LX);
+  alvo.y = clamp(alvo.y + (e.clientY-drag.y)*k, -LY, LY);
+  drag.x = e.clientX; drag.y = e.clientY;
+});
+const solta = e => { if (drag && e.pointerId === drag.id) drag = null; };
+addEventListener('pointerup', () => { if (ac && !mudo && estado !== 'pausa' && ac.state !== 'running') ac.resume(); });
+addEventListener('pointerup', solta); addEventListener('pointercancel', solta);
+function comecar(){
+  if (estado === 'jogo' || estado === 'pausa') return;
+  if (estado !== 'inicio' && performance.now() - s.fim < 900) return;
+  drag = null; alvo = null; novo(estado === 'perdeu' ? s.fase : 0, estado === 'perdeu' ? s.pontos0 : 0);   // perdeu: repete a fase
+}
+
+// ---------- lógica ----------
+function aviso(txt){ s.msg = txt; s.msgT = 0.8; }
+function rasante(){
+  s.rasantes++; s.onda = 0.3; s.combo = s.comboT > 0 ? s.combo+1 : 1; s.comboT = 3;
+  s.pontos += 100*Math.min(s.combo, 10);
+  s.shake = Math.max(s.shake, 0.07); som('rasante', s.combo);
+  s.v = Math.min(1.9, s.v + 0.05 + Math.min(s.combo,5)*0.006);
+  aviso(s.combo > 1 ? 'RASANTE x' + s.combo : 'RASANTE!');
+  for (let i=0;i<10;i++) s.sparks.push({x:s.x, y:s.y, vx:rnd(-4,4), vy:rnd(-4,4), t:0.4});
+}
+function batida(){
+  if (s.inv > 0) return;
+  s.batidas++; s.inv = 0.9; s.flash = 0.35; s.combo = 0; s.comboT = 0;
+  s.v = Math.max(0.8, s.v - 0.3); s.gap -= s.fase === 1 ? 4 : 7; aviso('BATIDA'); s.shake = 0.5; som('batida');
+}
+function testa(dx, dy, r){
+  const d = Math.hypot(dx, dy);
+  if (d < r + 0.2) batida();
+  else if (d < r + 1.45 && s.inv <= 0) rasante();
+}
+// o míssil repete o seu caminho com atraso e chega junto com uma parede, na batida
+function misseis(BATE){
+  const m = s.missil;
+  if (!m){
+    if (s.t < s.mislEm) return;
+    const w = s.ondas.filter(w => !w.ok && w.quando - s.t > 2.2*BATE).pop();
+    if (w){ s.missil = {w, ini:s.t, x:s.x, y:s.y}; som('alerta'); }
+    return;
+  }
+  m.x = s.caminho[0].x; m.y = s.caminho[0].y;
+  m.sobre = m.w.rochas.some(o => Math.hypot(o.x-m.x, o.y-m.y) < o.r + 0.8);
+  if (s.t < m.w.quando) return;
+  s.boom = {x:m.x, y:m.y, t:0.4, bom:m.sobre};
+  if (m.sobre){
+    s.abatidos++; s.pontos += 500; aviso('MÍSSIL DESTRUÍDO!'); som('batida'); s.shake = 0.25;
+    if (s.abatidos >= ALVOS) s.fimFase = s.t + 1;
+  } else { s.v = Math.max(0.9, s.v - 0.15); s.shake = 0.3; som('batida'); aviso('O MÍSSIL TE ACERTOU'); s.gap -= 3; }
+  s.missil = null; s.mislEm = s.t + 3*BATE;
+}
+function passo(dt){
+  // o relógio do jogo se acerta de leve com o da música
+  if (ac && ac.state === 'running' && s.audio0 !== undefined) dt *= 1 + clamp((ac.currentTime - s.audio0 - s.t)*0.5, -0.04, 0.04);
+  s.t += dt;
+  const fase = FASES[s.fase], prog = Math.min(1, (s.t - s.t0)/fase.dur);
+  let fimFase = s.fimFase;
+
+  // nave: acelera e desliza, para o movimento ficar fluido
+  let ix = (keys.arrowright||keys.d?1:0) - (keys.arrowleft||keys.a?1:0);
+  let iy = (keys.arrowdown||keys.s?1:0) - (keys.arrowup||keys.w?1:0);
+  let tx = ix*13, ty = iy*11.5;
+  if (alvo && !ix && !iy){ tx = clamp((alvo.x-s.x)*15, -18, 18); ty = clamp((alvo.y-s.y)*15, -18, 18); }
+  const a = 1 - Math.exp(-dt*16);
+  s.vx += (tx-s.vx)*a; s.vy += (ty-s.vy)*a;
+  s.x = clamp(s.x + s.vx*dt, -LX, LX); s.y = clamp(s.y + s.vy*dt, -LY, LY);
+
+  // velocidade e frota
+  if (s.v > 1) s.v = Math.max(1, s.v - 0.035*dt); else s.v = Math.min(1, s.v + 0.12*dt);
+  const frota = fase.frota[0] + (fase.frota[1]-fase.frota[0])*prog;
+  s.gap = Math.min(100, s.gap + (s.v - frota)*7*dt);
+
+  
+  // asteroides: uma onda por batida, com uma passagem que se move no compasso
+  const BATE = 60/BPM;
+  while (s.proxT - s.t < (ZF-ZN)/VEL && s.proxT < fimFase){
+    const c = passagem(), rochas = [];
+    const num = s.onda_n++;
+    const qtd = num < 6 ? fase.qtd - 6 : num % 2 ? fase.qtd - 4 : fase.qtd + 1;     // começo leve, depois forte e fraca
+    // Cemitério: a cada quatro batidas, um destroço comprido que gira e só abre no tempo certo
+    let helice = null;
+    if (s.fase === 1 && num >= 10 && num % 8 === 0){
+      const lado = rnd(0,1) < 0.5 ? -1 : 1, ang = rnd(0, Math.PI);
+      helice = {x: c.x + rnd(-1.5,1.5), y: c.y + rnd(-1,1), giro: lado*2.6, pecas: []};
+      for (let d=-5.6; d<=5.6; d+=0.85){
+        const x = helice.x + Math.cos(ang)*d, y = helice.y + Math.sin(ang)*d;
+        if (Math.hypot(x-c.x, y-c.y) > 1.35){ const o = novaRocha(x, y, 0.5); rochas.push(o); helice.pecas.push({o, d, ang}); }
+      }
+    }
+    const cabe = (x, y, raio, vao) => Math.hypot(x-c.x, y-c.y) > raio + vao &&
+      rochas.every(o => Math.hypot(x-o.x, y-o.y) > (o.r + raio)*0.9);
+    // duas rochas rentes à passagem, em lados sorteados, garantem o rasante
+    for (let i=0, t=0; i<2 && t<40; t++){
+      const a = rnd(0,7), raio = rnd(0.5,0.8), d = raio + rnd(0.8,1.2), x = c.x + Math.cos(a)*d, y = c.y + Math.sin(a)*d;
+      if (cabe(x, y, raio, 0.75)){ rochas.push(novaRocha(x, y, raio)); i++; }
+    }
+    // o resto se espalha pelo campo todo
+    for (let t=0; rochas.length < (helice ? helice.pecas.length + 4 : qtd) && t<300; t++){
+      const x = rnd(-LX-0.8, LX+0.8), y = rnd(-LY-0.6, LY+0.6), raio = rnd(0.4,1.0);
+      if (cabe(x, y, raio, 0.8)) rochas.push(novaRocha(x, y, raio));
+    }
+    s.ondas.push({quando: s.proxT, c, rochas, helice, ok:false});
+    s.proxT += BATE;
+  }
+  const vez = s.ondas.find(w => !w.ok);
+  for (const w of s.ondas){
+    for (const o of w.rochas) o.vez = w === vez;
+    const z = ZN + (w.quando - s.t)*VEL;
+    for (const o of w.rochas){ o.z = z; o.rot += o.giro*dt; }
+    if (w.helice){
+      const falta = Math.max(0, w.quando - s.t);
+      for (const {o, d, ang} of w.helice.pecas){
+        const a = ang + falta*w.helice.giro;
+        o.x = w.helice.x + Math.cos(a)*d; o.y = w.helice.y + Math.sin(a)*d;
+      }
+    }
+    if (!w.ok && s.t >= w.quando){
+      w.ok = true;
+      const folga = Math.min(...w.rochas.map(o => Math.hypot(o.x-s.x, o.y-s.y) - o.r));
+      if (folga < 0.2) batida(); else { s.pontos += 10; if (folga < 1.45 && s.inv <= 0) rasante(); }
+    }
+  }
+  s.ondas = s.ondas.filter(w => ZN + (w.quando - s.t)*VEL > 1.2);
+  s.rocks = s.ondas.flatMap(w => w.rochas);
+
+  // tiros da frota: avisam duas batidas antes e disparam na batida
+  if (s.fase !== 1 && s.t >= s.tiroEm - 2*BATE && s.tiroEm < fimFase){
+    s.shots.push({x: s.x, y: s.y, aviso: s.tiroEm - s.t, z: 2, ok:false});
+    s.tiroEm += fase.tiro*BATE;
+    som('alerta');
+  }
+  // frota por perto: caças laterais atiram também
+  if (s.fase === 0 && s.gap < 55 && s.t >= s.ladoEm && s.t + 2*BATE < fimFase){
+    s.lado = -(s.lado || 1);
+    s.shots.push({x: s.x, y: s.y, aviso: 2*BATE, z: 2, ok:false, lado: s.lado});
+    s.ladoEm = s.t + (s.gap < 30 ? 5 : 7)*BATE;
+    som('alerta');
+  }
+  for (const b of s.shots){
+    if (b.aviso > 0){ b.aviso -= dt; continue; }
+    const antes = b.z; b.z += 120*dt;
+    if (!b.ok && antes < ZN && b.z >= ZN){ b.ok = true; testa(b.x-s.x, b.y-s.y, 0.25); }
+  }
+  s.shots = s.shots.filter(b => b.z < ZF);
+
+  s.caminho.push({t:s.t, x:s.x, y:s.y});
+  while (s.caminho.length > 1 && s.caminho[1].t <= s.t - ATRASO) s.caminho.shift();
+  if (s.fase === 1 && fimFase === Infinity) misseis(BATE);
+  if (s.fase === 2){
+    s.gap = Math.max(s.gap, 70);                 // aqui o adversário é o rival, não a frota
+    s.meu += s.v*dt; s.dele += (1.2 + 0.22*prog)*dt;
+    if (s.meu >= META && fimFase === Infinity) s.fimFase = fimFase = s.t;
+    else if (s.dele >= META && s.meu < META){ s.motivo = 'rival'; fecha('perdeu'); return; }
+  }
+  if (s.boom && (s.boom.t -= dt) <= 0) s.boom = null;
+
+  for (const p of s.sparks){ p.x += p.vx*dt; p.y += p.vy*dt; p.t -= dt; }
+  s.sparks = s.sparks.filter(p => p.t > 0);
+  s.zoom += (1 - 0.17*(s.v-1) - s.zoom)*(1 - Math.exp(-dt*5));
+  s.rastro.push({x:s.x, y:s.y}); if (s.rastro.length > 14) s.rastro.shift();
+  s.inv -= dt; s.flash -= dt; s.onda -= dt; s.shake = Math.max(0, s.shake - dt); s.msgT -= dt; s.comboT -= dt; s.titulo -= dt;
+
+  if (s.gap <= 0){ s.gap = 0; s.motivo = 'frota'; fecha('perdeu'); }
+  else if (s.t >= fimFase + 0.5){
+    s.pontos += 2000;
+    if (s.fase < FASES.length-1){ s.gap = Math.max(s.gap, 70); iniciaFase(s.fase+1); }     // segue voando
+    else fecha('venceu');
+  }
+}
+
+// ---------- desenho ----------
+const proj = (x,y,z) => {
+  const cx = s ? s.x*0.55 : 0, cy = s ? s.y*0.55 - 0.7 : -0.7;
+  const f = F*(estado === 'jogo' ? s.zoom : 1);
+  return [W/2 + (x-cx)*f/z, H/2 + (y-cy)*f/z, f/z];
+};
+function poly(pts, cor){
+  g.beginPath(); pts.forEach((p,i) => i ? g.lineTo(p[0],p[1]) : g.moveTo(p[0],p[1]));
+  g.closePath(); g.fillStyle = cor; g.fill();
+}
+function clarao(){ return Math.pow(1 - ((s.t-s.t0)/(2*TEMPO))%1, 3); }
+function rocha(o){
+  const [x,y,k] = proj(o.x,o.y,o.z), R = o.r*k, n = o.forma.length;
+  const pts = o.forma.map((f,i) => { const a = o.rot + i/n*Math.PI*2; return [x+Math.cos(a)*R*f, y+Math.sin(a)*R*f]; });
+  let alfa = clamp(1 - (o.z-ZN)/75, 0.18, 1);
+  if (s.fase === 2) alfa = clamp((40 + 75*clarao() - (o.z-ZN))/14, 0, 1);
+  g.globalAlpha = alfa * (o.z < ZN ? 0.3 : 1);
+  poly(pts, o.corpo);
+  g.strokeStyle = o.vez ? o.borda : 'rgba(160,160,180,0.45)'; g.lineWidth = o.vez ? 2 + 2*Math.pow(1-((s.t-s.t0)/TEMPO)%1, 3) : 1; g.stroke();
+  g.fillStyle = 'rgba(0,0,0,0.28)'; g.beginPath(); g.arc(x-R*0.25, y+R*0.15, R*0.25, 0, 7); g.fill();
+  g.globalAlpha = 1;
+}
+function tiro(b){
+  if (b.aviso > 0){
+    const [x,y,k] = proj(b.x,b.y,ZN), r = k*(0.45 + b.aviso);
+    g.strokeStyle = '#ff3b5c'; g.lineWidth = 3;
+    g.beginPath(); g.arc(x,y,r,0,7); g.stroke();
+    g.beginPath(); g.moveTo(x-r*1.3,y); g.lineTo(x-r*0.5,y); g.moveTo(x+r*0.5,y); g.lineTo(x+r*1.3,y); g.stroke();
+    return;
+  }
+  const a = proj(b.x,b.y,Math.max(2,b.z-5)), c = proj(b.x,b.y,b.z);
+  g.lineCap = 'round';
+  g.strokeStyle = '#ff3b5c'; g.lineWidth = Math.max(2, c[2]*0.3);
+  g.beginPath(); g.moveTo(a[0],a[1]); g.lineTo(c[0],c[1]); g.stroke();
+  g.strokeStyle = '#fff'; g.lineWidth = Math.max(1, c[2]*0.08); g.stroke();
+}
+// caça Sombra: flecha preta e achatada, como no Voo da Nave (x = lado, y = altura, z = frente negativa)
+function nave(){
+  const [cx,cy,k] = proj(s.x,s.y,ZN), u = k*0.56;
+  const rol = s.vx*0.055, c = Math.cos(rol), sn = Math.sin(rol);
+  const incl = 0.3 + s.vy*0.014, ci = Math.cos(incl), si = Math.sin(incl), D = 6;
+  // x = lado, y = altura, z = comprimento (negativo é o nariz)
+  const P = (x,y,z) => {
+    const a = x*c + y*sn, b = y*c - x*sn, frente = -z;
+    const sobe = b*ci + frente*si, fundo = frente*ci - b*si, f = D/(D+fundo);
+    return [W/2 + (cx + a*u - W/2)*f, H/2 + (cy - sobe*u - H/2)*f];
+  };
+  const forma = (pts, cor, borda) => {
+    g.beginPath(); pts.forEach(([x,y,z],i) => { const q = P(x,y,z); i ? g.lineTo(q[0],q[1]) : g.moveTo(q[0],q[1]); });
+    g.closePath(); g.fillStyle = cor; g.fill();
+    if (borda){ g.strokeStyle = borda; g.lineWidth = 1.3; g.lineJoin = 'round'; g.stroke(); }
+  };
+  // rastro dos dois motores
+  g.lineCap = 'round';
+  const n = s.rastro.length;
+  for (const l of [-1,1]) for (let i=1;i<n;i++){
+    const a = proj(s.rastro[i-1].x + l*0.11, s.rastro[i-1].y, ZN - (n-i)*0.14), b = proj(s.rastro[i].x + l*0.11, s.rastro[i].y, ZN - (n-i-1)*0.14);
+    g.strokeStyle = 'rgba(255,64,96,' + i/n*0.35 + ')'; g.lineWidth = i*0.4;
+    g.beginPath(); g.moveTo(a[0],a[1]); g.lineTo(b[0],b[1]); g.stroke();
+  }
+  if (s.inv > 0 && Math.floor(s.inv*12)%2) return;
+  const asa = [[0,-1.9],[0.35,-0.85],[1.6,0.9],[1.5,1.1],[0.75,0.62],[0.45,0.98],[0,0.8],[-0.45,0.98],[-0.75,0.62],[-1.5,1.1],[-1.6,0.9],[-0.35,-0.85]];
+  forma(asa.map(([x,z]) => [x,-0.13,z]), '#141826', '#6d769a');     // barriga
+  forma(asa.map(([x,z]) => [x,0,z]), '#353c54', '#b4bfe6');
+  for (const l of [-1,1]){
+    g.shadowColor = '#ff3a55'; g.shadowBlur = 8;
+    forma([[0.28*l,0.02,-0.88],[1.45*l,0.02,0.8],[1.33*l,0.02,0.86],[0.22*l,0.02,-0.68]], '#ff3a55');
+    g.shadowBlur = 0;
+    forma([[0.4*l,0.02,0],[0.95*l,0.02,0.5],[0.55*l,0.02,0.68]], '#151926');
+    forma([[1.24*l,0.05,-0.15],[1.34*l,0.05,-0.15],[1.36*l,0.05,0.9],[1.24*l,0.05,0.9]], '#59617e');   // canhão
+  }
+  // fuselagem com volume
+  const nariz = [0,0.03,-1.85], meio = [0,0.4,-0.1], cauda = [0,0.36,1.0];
+  for (const l of [-1,1]){
+    forma([nariz, meio, [0.34*l,0,0.2]], l < 0 ? '#454d69' : '#2c3248', '#6d769a');
+    forma([[0.34*l,0,0.2], meio, cauda, [0.46*l,0,1.0]], l < 0 ? '#3f4761' : '#282d41', '#6d769a');
+  }
+  forma([[0,0.2,-1.15],[0.14,0.3,-0.55],[0,0.47,-0.12],[-0.14,0.3,-0.55]], '#8c2438', '#ff8092');        // cabine
+  forma([[-0.46,0,1.0],cauda,[0.46,0,1.0],[0.2,-0.13,1.0],[-0.2,-0.13,1.0]], '#1b1f2e', '#8791b4');        // traseira
+  // lemes em pé, abertos para fora
+  for (const l of [-1,1])
+    forma([[0.55*l,0.02,0.35],[0.95*l,0.6,0.9],[1.0*l,0.6,1.12],[0.6*l,0.02,1.0]], '#232839', '#b4bfe6');
+  // motores de frente para quem olha
+  const forca = 0.5 + (s.v-0.7)*0.9 + Math.random()*0.15;
+  for (const l of [-1,1]){
+    const [mx,my] = P(0.24*l,0.07,1.02), R = u*0.15;
+    g.fillStyle = '#0b0d16'; g.beginPath(); g.arc(mx,my,R*1.15,0,7); g.fill();
+    g.strokeStyle = '#8791b4'; g.lineWidth = 1.5; g.stroke();
+    g.globalCompositeOperation = 'lighter';
+    const G = R*(1.5 + forca), luz = g.createRadialGradient(mx,my,0,mx,my,G);
+    luz.addColorStop(0,'#fff'); luz.addColorStop(0.3,'#ff4060'); luz.addColorStop(1,'rgba(255,64,96,0)');
+    g.fillStyle = luz; g.beginPath(); g.arc(mx,my,G,0,7); g.fill();
+    g.globalCompositeOperation = 'source-over';
+  }
+  for (const l of [-1,1]){ const [x,y] = P(1.56*l,0.03,0.98); g.fillStyle = l < 0 ? '#ff3030' : '#30ff70'; g.beginPath(); g.arc(x,y,Math.max(1.5,u*0.05),0,7); g.fill(); }
+  // onda de choque do rasante
+  if (s.onda > 0){
+    g.strokeStyle = 'rgba(255,226,122,' + s.onda*3 + ')'; g.lineWidth = 3;
+    g.beginPath(); g.arc(cx,cy,u*(1.2 + (0.3-s.onda)*8),0,7); g.stroke();
+  }
+}
+function texto(t, x, y, tam, cor, al){
+  g.font = 'bold ' + tam + 'px system-ui,sans-serif'; g.fillStyle = cor; g.textAlign = al || 'center';
+  g.textBaseline = 'middle'; g.fillText(t,x,y);
+}
+function cacaInimigo(x, y, t, lado){
+  g.save(); g.translate(x,y); g.rotate(lado*0.35);
+  poly([[0,-t*0.7],[t*0.25,0],[t,t*0.1],[t*0.9,t*0.45],[t*0.2,t*0.3],[0,t*0.5],[-t*0.2,t*0.3],[-t*0.9,t*0.45],[-t,t*0.1],[-t*0.25,0]].map(p => p), '#4a4252');
+  g.strokeStyle = '#ff8a5c'; g.lineWidth = 1.5; g.stroke();
+  g.fillStyle = '#ffb02e';
+  for (const l of [-1,1]){ g.beginPath(); g.arc(l*t*0.22, t*0.38, t*0.1*(1+Math.random()*0.3), 0, 7); g.fill(); }
+  g.restore();
+}
+// quanto mais perto a frota, mais caças sobem na tela
+function frota(){
+  const perto = clamp((60 - s.gap)/55, 0, 1), lados = new Set(s.shots.filter(b => b.lado && b.aviso > 0).map(b => b.lado));
+  const t = Math.min(W,H)*(0.05 + 0.05*perto), balanco = i => Math.sin(s.t*2.2 + i*2)*8;
+  if (perto > 0 || lados.size){
+    for (const l of [-1,1]){
+      if (perto <= 0 && !lados.has(l)) continue;
+      cacaInimigo(W/2 + l*(W/2 - t*1.1), H*(0.86 - 0.16*perto) + balanco(l), t, -l);
+      if (perto > 0.55) cacaInimigo(W/2 + l*W*0.2, H - t*0.9 + balanco(l+3), t*0.8, -l*0.4);
+    }
+  }
+  for (const b of s.shots) if (b.lado && b.aviso > 0){
+    const [x,y] = proj(b.x,b.y,ZN);
+    g.strokeStyle = 'rgba(255,90,60,0.6)'; g.lineWidth = 1.5; g.setLineDash([8,7]);
+    g.beginPath(); g.moveTo(W/2 + b.lado*(W/2 - t*1.1), H*(0.86 - 0.16*perto)); g.lineTo(x,y); g.stroke(); g.setLineDash([]);
+  }
+}
+function missil(){
+  if (s.boom){
+    const [x,y,k] = proj(s.boom.x, s.boom.y, ZN), r = k*(0.3 + (0.4-s.boom.t)*4);
+    g.globalAlpha = s.boom.t*2.5; g.fillStyle = s.boom.bom ? '#ffe27a' : '#ff3b5c';
+    g.beginPath(); g.arc(x,y,r,0,7); g.fill(); g.globalAlpha = 1;
+  }
+  const m = s.missil; if (!m) return;
+  const falta = clamp((m.w.quando - s.t)/(m.w.quando - m.ini), 0, 1);
+  const [x,y,k] = proj(m.x, m.y, ZN), R = k*(0.4 + falta*1.4), cor = m.sobre ? '#5dff9a' : '#ff8a2a';
+  g.strokeStyle = cor; g.lineWidth = 3; g.beginPath(); g.arc(x,y,R,0,7); g.stroke();
+  poly([[x,y-k*0.22],[x+k*0.16,y],[x,y+k*0.22],[x-k*0.16,y]], cor);
+}
+function rival(){
+  const d = s.dele - s.meu;
+  if (d <= 0){ texto('▼ rival ' + Math.round(-d*10) + ' m atrás', W/2, H-28, 14, '#ffd23c'); return; }
+  const [x,y,k] = proj(2.4*Math.sin(s.t*1.3), -1.6 + Math.sin(s.t*0.9), ZN + 2 + Math.min(d,12)*1.6), u = k*0.6;
+  poly([[x,y-u*0.55],[x+u*1.2,y+u*0.25],[x+u*0.25,y+u*0.15],[x-u*0.25,y+u*0.15],[x-u*1.2,y+u*0.25]], '#c9931a');
+  g.fillStyle = '#fff2a8';
+  for (const l of [-1,1]){ g.beginPath(); g.arc(x+l*u*0.22, y+u*0.2, Math.max(2,u*0.13), 0, 7); g.fill(); }
+  texto('RIVAL +' + Math.round(d*10) + ' m', x, y-u*0.9, 12, '#ffd23c');
+}
+function desenha(dt){
+  g.fillStyle = s ? FASES[s.fase].fundo : '#05060f'; g.fillRect(0,0,W,H);
+  const v = estado === 'jogo' ? s.v : estado === 'pausa' ? 0 : 0.3;
+  g.save();
+  if (estado === 'jogo' && s.shake > 0) g.translate(rnd(-1,1)*s.shake*22, rnd(-1,1)*s.shake*22);
+  g.lineCap = 'round';
+  for (const e of stars){
+    e.z -= 65*v*v*dt; if (e.z < 1){ e.z = ZF; e.x = rnd(-30,30); e.y = rnd(-22,22); }
+    const a = proj(e.x,e.y,e.z), b = proj(e.x,e.y,e.z + v*v*v*5);
+    g.strokeStyle = 'rgba(190,210,255,' + clamp(1-e.z/ZF,0.15,0.9) + ')'; g.lineWidth = 1.5;
+    g.beginPath(); g.moveTo(a[0],a[1]); g.lineTo(b[0]+0.1,b[1]); g.stroke();
+  }
+  if (!s){ g.restore(); tela('ASTEROIDES & TIROS', ['3 fases: fuga, mísseis e corrida.', 'Ache a brecha e raspe nas rochas.', 'Setas / WASD ou arraste o dedo.', 'P pausa · M liga e desliga o som.'], 'Toque ou Enter para voar'); return; }
+
+  const todos = s.rocks.slice().sort((a,b) => b.z-a.z);
+  todos.filter(o => o.z >= ZN).forEach(rocha);
+  s.shots.forEach(tiro);
+  if (s.fase === 2 && estado !== 'perdeu') rival();
+  nave();
+  missil();
+  todos.filter(o => o.z < ZN).forEach(rocha);
+  for (const p of s.sparks){ const [x,y] = proj(p.x,p.y,ZN); g.fillStyle = '#ffe27a'; g.fillRect(x-2,y-2,4,4); }
+  if (s.flash > 0){ g.fillStyle = 'rgba(255,40,70,' + s.flash + ')'; g.fillRect(0,0,W,H); }
+
+  g.restore();
+  if (estado === 'jogo' || estado === 'pausa') frota();
+  if (estado === 'jogo' && s.v > 1.1){
+    const i = clamp((s.v-1.1)*1.4, 0, 0.8), R = Math.hypot(W,H)/2;
+    g.strokeStyle = 'rgba(150,220,255,' + i*0.6 + ')'; g.lineWidth = 2;
+    for (let n=0;n<26;n++){
+      const a = rnd(0,7), d = R*rnd(0.55,0.9), l = R*rnd(0.1,0.3);
+      g.beginPath(); g.moveTo(W/2+Math.cos(a)*d, H/2+Math.sin(a)*d); g.lineTo(W/2+Math.cos(a)*(d+l), H/2+Math.sin(a)*(d+l)); g.stroke();
+    }
+  }
+
+  if (estado === 'jogo'){
+    const p = Math.pow(1 - ((s.t-s.t0)/TEMPO)%1, 3);
+    g.strokeStyle = 'rgba(120,140,255,' + p*0.45 + ')'; g.lineWidth = 10; g.strokeRect(0,0,W,H);
+  }
+
+  // painel
+  const bw = Math.min(W-32, 420), bx = (W-bw)/2;
+  texto(s.fase === 2 ? 'Você × rival (◆)' : 'Distância da frota', bx, 18, 13, '#c8d2ff', 'left');
+  texto('Fase ' + (s.fase+1) + '/3 · ' + (s.fase === 0 ? Math.max(0, Math.ceil(s.fimFase-s.t)) + ' s' : s.fase === 1 ? 'mísseis ' + s.abatidos + '/' + ALVOS : 'faltam ' + Math.max(0, Math.round((META-s.meu)*10)) + ' m'), bx+bw, 18, 13, '#c8d2ff', 'right');
+  g.fillStyle = '#1c2140'; g.fillRect(bx,30,bw,10);
+  if (s.fase === 2){
+    g.fillStyle = '#4fd8ff'; g.fillRect(bx,30,bw*Math.min(1,s.meu/META),10);
+    const rx = bx + bw*Math.min(1,s.dele/META);
+    poly([[rx,28],[rx+7,35],[rx,42],[rx-7,35]], '#ffd23c');
+  } else {
+    g.fillStyle = s.gap > 50 ? '#4fe08a' : s.gap > 22 ? '#ffc14d' : '#ff3b5c'; g.fillRect(bx,30,bw*s.gap/100,10);
+  }
+  texto('Velocidade ' + Math.round(s.v*2400) + ' km/s', bx, 56, 14, s.v >= FASES[s.fase].frota[0] ? '#4fe08a' : '#ffc14d', 'left');
+  texto(s.pontos.toLocaleString('pt-BR') + ' pts', bx+bw, 56, 16, '#fff', 'right');
+  texto('Recorde ' + Math.max(recorde, s.pontos).toLocaleString('pt-BR'), bx+bw, 76, 11, '#8d97c4', 'right');
+  if (estado === 'jogo') texto('II', 30, H-30, 22, '#8d97c4');
+  if (s.titulo > 0 && estado === 'jogo'){
+    g.globalAlpha = clamp(s.titulo, 0, 1);
+    texto('FASE ' + (s.fase+1), W/2, H*0.13, 16, '#c8d2ff'); texto(FASES[s.fase].nome, W/2, H*0.13+28, Math.min(26, W*0.062), FASES[s.fase].borda);
+    texto(OBJETIVOS[s.fase], W/2, H*0.13+56, Math.min(15, W*0.039), '#fff');
+    g.globalAlpha = 1;
+  }
+  if (s.msgT > 0) texto(s.msg, W/2, H*0.22, 26, s.msg === 'BATIDA' ? '#ff6b81' : '#ffe27a');
+  if (s.gap <= 22 && estado === 'jogo') texto('A FROTA ESTÁ PERTO!', W/2, 100, 16, '#ff6b81');
+
+  const res = [s.pontos.toLocaleString('pt-BR') + ' pontos', s.novoRecorde ? 'NOVO RECORDE!' : 'Recorde: ' + recorde.toLocaleString('pt-BR'), 'Rasantes: ' + s.rasantes, 'Batidas: ' + s.batidas, 'Fase ' + (s.fase+1) + ': ' + FASES[s.fase].nome];
+  if (estado === 'pausa') tela('PAUSA', ['P ou II pausam o jogo.'], 'Toque ou Enter para continuar');
+  if (estado === 'venceu') tela('VOCÊ ESCAPOU!', res, 'Toque ou Enter para voar de novo');
+  if (estado === 'perdeu') tela(s.motivo === 'rival' ? 'O RIVAL CHEGOU PRIMEIRO' : 'A FROTA TE PEGOU', res, 'Toque ou Enter para repetir a fase');
+}
+function tela(titulo, linhas, acao){
+  g.fillStyle = 'rgba(5,6,15,0.72)'; g.fillRect(0,0,W,H);
+  const m = Math.min(W,H);
+  texto(titulo, W/2, H*0.3, Math.min(34, W*0.07), '#fff');
+  linhas.forEach((l,i) => texto(l, W/2, H*0.44 + i*26, Math.min(17, W*0.043), '#c8d2ff'));
+  texto(acao, W/2, H*0.72, Math.min(18, W*0.045), '#ffe27a');
+}
+
+function botaoSom(){
+  texto('♪', W-32, H-32, 28, mudo ? '#555b7a' : '#ffe27a');
+  if (mudo){ g.strokeStyle = '#ff6b81'; g.lineWidth = 3; g.beginPath(); g.moveTo(W-46,H-18); g.lineTo(W-18,H-46); g.stroke(); }
+}
+let ultimo = 0;
+function quadro(agora){
+  const dt = Math.min(0.033, (agora-ultimo)/1000 || 0); ultimo = agora;
+  if (estado === 'jogo') passo(dt);
+  desenha(dt); botaoSom();
+  requestAnimationFrame(quadro);
+}
+requestAnimationFrame(quadro);
+</script>
+
+<script>
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('./service.worker.js').catch(error => console.warn('Não foi possível ativar o modo offline:', error));
+  });
+}
+</script>
+</body>
+</html>

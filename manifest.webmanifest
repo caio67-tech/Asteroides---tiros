@@ -1,0 +1,10 @@
+{
+  "name": "Asteroides & Tiros",
+  "short_name": "Asteroides & Tiros",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#05060f",
+  "theme_color": "#05060f",
+  "lang": "pt-BR"
+}
